@@ -63,7 +63,6 @@ def token_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
         token = None
-
         if 'Authorization' in request.headers:
             token = request.headers['Authorization'].split(" ")[1]
 
@@ -73,6 +72,35 @@ def token_required(f):
         try:
             data = jwt.decode(token, app.config['SECRET_KEY'], algorithms=['HS256'])
             request.user_id = data['user_id']
+        except:
+            return jsonify({'message': 'Token is invalid'}), 401
+        return f(*args, **kwargs)
+    return decorated
+
+def admin_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        token = None
+        if 'Authorization' in request.headers:
+            token = request.headers['Authorization'].split(" ")[1]
+
+        if not token:
+            return jsonify({'message': 'Token is missing'}), 401
+
+        try:
+            data = jwt.decode(token, app.config['SECRET_KEY'], algorithms=['HS256'])
+            user_id = data['user_id']
+            
+            conn = get_db_connection()
+            cursor = conn.cursor()
+            cursor.execute("SELECT is_admin FROM users WHERE id = %s", (user_id,))
+            user = cursor.fetchone()
+            conn.close()
+            
+            if not user or not user['is_admin']:
+                return jsonify({'message': 'Admin permission required'}), 403
+                
+            request.user_id = user_id
         except:
             return jsonify({'message': 'Token is invalid'}), 401
 
@@ -127,6 +155,49 @@ def register():
     finally:
         if conn: conn.close()
 
+@app.route('/api/admin/register', methods=['POST'])
+def admin_register():
+    data = request.get_json()
+    required = ['username', 'email', 'password', 'phone_number', 'full_name']
+    is_valid, error = validate_json(data, required)
+    if not is_valid:
+        return jsonify({'error': error}), 400
+    
+    conn = None
+    try:
+        password_bytes = str(data['password']).encode('utf-8')
+        hashed_password = bcrypt.hashpw(password_bytes, bcrypt.gensalt()).decode('utf-8')
+        
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        
+        cursor.execute("SELECT id FROM users WHERE email=%s OR username=%s", 
+                       (data['email'], data['username']))
+        if cursor.fetchone():
+            return jsonify({'error': 'Email or username already exists'}), 400
+        
+        cursor.execute("""
+            INSERT INTO users (username, email, password, phone_number, full_name, is_admin, created_at)
+            VALUES (%s, %s, %s, %s, %s, TRUE, %s)
+        """, (data['username'], data['email'], hashed_password, 
+              data['phone_number'], data['full_name'], datetime.now()))
+        
+        user_id = int(cursor.lastrowid)
+        
+        cursor.execute("""
+            INSERT INTO accounts (user_id, balance, savings_balance, created_at)
+            VALUES (%s, 0.00, 0.00, %s)
+        """, (user_id, datetime.now()))
+        
+        conn.commit()
+        return jsonify({'message': 'Admin registered successfully', 'user_id': user_id}), 201
+
+    except Exception as e:
+        if conn: conn.rollback()
+        return jsonify({'error': str(e)}), 500
+    finally:
+        if conn: conn.close()
+    
 @app.route('/api/login', methods=['POST'])
 def login():
     data = request.json
@@ -149,7 +220,13 @@ def login():
 
     return jsonify({
         'message': 'Login successful',
-        'token': token
+        'token': token,
+        'user': {
+            'id': user['id'],
+            'username': user['username'],
+            'email': user['email'],
+            'is_admin': bool(user.get('is_admin', False))
+        }
     }), 200
 
 @app.route('/api/users', methods=['GET'])
@@ -467,6 +544,57 @@ def repay_loan():
     finally:
         if conn: conn.close()
 
+@app.route('/api/shares/buy', methods=['POST'])
+@token_required
+def buy_shares():
+    data = request.get_json()
+    is_valid, error = validate_json(data, ['user_id', 'amount'])
+    if not is_valid:
+        return jsonify({'error': error}), 400
+        
+    try:
+        amount = Decimal(str(data['amount']))
+        if amount <= 0:
+            return jsonify({'error': 'Amount must be greater than zero'}), 400
+    except Exception:
+        return jsonify({'error': 'Invalid amount format'}), 400
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        
+        # Check cash balance
+        cursor.execute("SELECT balance FROM accounts WHERE user_id = %s", (data['user_id'],))
+        row = cursor.fetchone()
+        if not row:
+            return jsonify({'error': 'Account not found'}), 404
+        
+        current_balance = Decimal(str(row['balance']))
+        if current_balance < amount:
+            return jsonify({'error': 'Insufficient cash balance to purchase shares'}), 400
+            
+        ref = f"SHR-{uuid.uuid4().hex[:8].upper()}"
+        
+        # 1. Deduct from cash balance
+        cursor.execute("UPDATE accounts SET balance = balance - %s WHERE user_id = %s", (amount, data['user_id']))
+        # 2. Add to shares balance
+        cursor.execute("UPDATE accounts SET shares_balance = shares_balance + %s WHERE user_id = %s", (amount, data['user_id']))
+        
+        # Record transaction
+        cursor.execute("""
+            INSERT INTO transactions (user_id, amount, transaction_type, status, reference_code, description)
+            VALUES (%s, %s, 'SHARE_PURCHASE', 'COMPLETED', %s, 'Share Subscription')
+        """, (data['user_id'], amount, ref))
+        
+        conn.commit()
+        return jsonify({'message': 'Shares purchased successfully', 'reference': ref}), 200
+    except Exception as e:
+        if conn: conn.rollback()
+        return jsonify({'error': str(e)}), 500
+    finally:
+        if conn: conn.close()
+
 @app.route('/api/user/summary/<int:user_id>', methods=['GET'])
 def get_user_summary(user_id):
     conn = None
@@ -476,7 +604,7 @@ def get_user_summary(user_id):
         
         # Account info
         cursor.execute("""
-            SELECT u.username, u.full_name, a.balance, a.savings_balance 
+            SELECT u.username, u.full_name, a.balance, a.savings_balance, a.shares_balance 
             FROM users u JOIN accounts a ON u.id = a.user_id WHERE u.id = %s
         """, (user_id,))
         user_data = cursor.fetchone()
@@ -491,6 +619,185 @@ def get_user_summary(user_id):
             'user': user_data,
             'recent_transactions': recent
         }), 200
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+    finally:
+        if conn: conn.close()
+
+# ===== ADMIN ROUTES =====
+@app.route('/api/admin/stats', methods=['GET'])
+@admin_required
+def get_admin_stats():
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        
+        # Total Users
+        cursor.execute("SELECT COUNT(*) as total FROM users")
+        total_users = cursor.fetchone()['total']
+        
+        # Total Savings
+        cursor.execute("SELECT SUM(savings_balance) as total FROM accounts")
+        total_savings = cursor.fetchone()['total'] or 0
+        
+        # Total Shares
+        cursor.execute("SELECT SUM(shares_balance) as total FROM accounts")
+        total_shares = cursor.fetchone()['total'] or 0
+        
+        # Pending Loans
+        cursor.execute("SELECT COUNT(*) as total FROM loans WHERE status = 'PENDING'")
+        pending_loans = cursor.fetchone()['total']
+        
+        # Total Disbursed (Simplified)
+        cursor.execute("SELECT SUM(amount) as total FROM loans WHERE status = 'APPROVED'")
+        total_disbursed = cursor.fetchone()['total'] or 0
+        
+        return jsonify({
+            'total_users': total_users,
+            'total_savings': float(total_savings),
+            'total_shares': float(total_shares),
+            'pending_loans': pending_loans,
+            'total_disbursed': float(total_disbursed)
+        }), 200
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+    finally:
+        if conn: conn.close()
+
+@app.route('/api/admin/users', methods=['GET'])
+@admin_required
+def admin_get_users():
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT u.id, u.username, u.email, u.full_name, u.phone_number, u.created_at,
+                   a.balance, a.savings_balance, a.shares_balance
+            FROM users u
+            JOIN accounts a ON u.id = a.user_id
+        """)
+        users = cursor.fetchall()
+        return jsonify(users), 200
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+    finally:
+        if conn: conn.close()
+
+@app.route('/api/admin/loans', methods=['GET'])
+@admin_required
+def admin_get_loans():
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT l.*, u.username, u.full_name 
+            FROM loans l 
+            JOIN users u ON l.user_id = u.id 
+            ORDER BY l.applied_at DESC
+        """)
+        loans = cursor.fetchall()
+        return jsonify(loans), 200
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+    finally:
+        if conn: conn.close()
+
+@app.route('/api/admin/loans/action', methods=['POST'])
+@admin_required
+def admin_loan_action():
+    data = request.json
+    loan_id = data.get('loan_id')
+    action = data.get('action') # 'APPROVED' or 'REJECTED'
+    
+    if action not in ['APPROVED', 'REJECTED']:
+        return jsonify({'error': 'Invalid action'}), 400
+        
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        
+        # Get loan details
+        cursor.execute("SELECT * FROM loans WHERE id = %s", (loan_id,))
+        loan = cursor.fetchone()
+        if not loan:
+            return jsonify({'error': 'Loan not found'}), 404
+            
+        if loan['status'] != 'PENDING':
+            return jsonify({'error': 'Loan already processed'}), 400
+            
+        # Update loan status
+        cursor.execute("UPDATE loans SET status = %s, approved_at = %s WHERE id = %s", 
+                       (action, datetime.now() if action == 'APPROVED' else None, loan_id))
+        
+        # If approved, disburse funds
+        if action == 'APPROVED':
+            amount = loan['amount']
+            user_id = loan['user_id']
+            ref = f"LDS-{uuid.uuid4().hex[:8].upper()}"
+            
+            # Add to balance
+            cursor.execute("UPDATE accounts SET balance = balance + %s WHERE user_id = %s", (amount, user_id))
+            
+            # Record transaction
+            cursor.execute("""
+                INSERT INTO transactions (user_id, amount, transaction_type, status, reference_code, description)
+                VALUES (%s, %s, 'LOAN_DISBURSEMENT', 'COMPLETED', %s, %s)
+            """, (user_id, amount, ref, f"Disbursement for Loan #{loan_id}"))
+            
+        conn.commit()
+        return jsonify({'message': f'Loan {action.lower()} successfully'}), 200
+    except Exception as e:
+        if conn: conn.rollback()
+        return jsonify({'error': str(e)}), 500
+    finally:
+        if conn: conn.close()
+
+@app.route('/api/admin/config', methods=['GET', 'POST'])
+@admin_required
+def admin_config():
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        
+        if request.method == 'POST':
+            data = request.json
+            cursor.execute("""
+                UPDATE system_config 
+                SET loan_interest_rate = %s, share_price = %s 
+                WHERE id = 1
+            """, (data.get('interest_rate'), data.get('share_price')))
+            conn.commit()
+            return jsonify({'message': 'Configuration updated successfully'}), 200
+            
+        cursor.execute("SELECT * FROM system_config WHERE id = 1")
+        config = cursor.fetchone()
+        return jsonify(config), 200
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+    finally:
+        if conn: conn.close()
+
+
+@app.route('/api/admin/transactions', methods=['GET'])
+@admin_required
+def admin_get_transactions():
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT t.*, u.username 
+            FROM transactions t 
+            JOIN users u ON t.user_id = u.id 
+            ORDER BY t.created_at DESC
+        """)
+        transactions = cursor.fetchall()
+        return jsonify(transactions), 200
     except Exception as e:
         return jsonify({'error': str(e)}), 500
     finally:
